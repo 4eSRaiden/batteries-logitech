@@ -18,6 +18,11 @@ pub const PRO_X_NAME: &str = "PRO X Wireless Gaming Headset";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Percent(u8),
+    /// Valeur du champ batterie de la réponse JBL, avec son indicateur de charge.
+    JblFlip3 {
+        percent: u8,
+        charging: bool,
+    },
     Voltage(u16),
     /// Résultat brut de la commande ADC du PRO X 046D:0ABA.
     ProXReading {
@@ -49,6 +54,16 @@ impl State {
     pub fn readable(&self) -> String {
         match self {
             Self::Percent(n) => format!("{n} %"),
+            Self::JblFlip3 { percent, charging } if *percent <= 100 => format!(
+                "{percent} % · {}/5 · {}",
+                five_bars(*percent),
+                if *charging {
+                    "en charge"
+                } else {
+                    "sur batterie"
+                }
+            ),
+            Self::JblFlip3 { .. } => "Niveau indisponible".into(),
             Self::Voltage(mv) => format!(
                 "{},{:03} V · Pourcentage indisponible",
                 mv / 1000,
@@ -87,7 +102,16 @@ impl State {
 }
 
 /// Heure de la dernière vraie mesure, convertie avec le fuseau local Windows.
+pub fn five_bars(percent: u8) -> u8 {
+    percent.min(100).div_ceil(20)
+}
 pub fn observed_time(epoch: u64) -> String {
+    format_observation(epoch, false)
+}
+pub fn observed_datetime(epoch: u64) -> String {
+    format_observation(epoch, true)
+}
+fn format_observation(epoch: u64, date: bool) -> String {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
@@ -107,10 +131,20 @@ pub fn observed_time(epoch: u64) -> String {
     if unsafe { FileTimeToSystemTime(&ft, &mut utc) } == 0 {
         return "heure inconnue".into();
     }
-    if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) } == 0 {
-        return format!("{:02}:{:02} UTC", utc.wHour, utc.wMinute);
+    let (t, suffix) =
+        if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) } == 0 {
+            (utc, " UTC")
+        } else {
+            (local, "")
+        };
+    if date {
+        format!(
+            "{:02}/{:02}/{} à {:02}:{:02}{suffix}",
+            t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute
+        )
+    } else {
+        format!("{:02}:{:02}{suffix}", t.wHour, t.wMinute)
     }
-    format!("{:02}:{:02}", local.wHour, local.wMinute)
 }
 
 pub const ROLES: [&str; 2] = ["Souris Logitech", "Casque Logitech"];

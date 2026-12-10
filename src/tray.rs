@@ -196,7 +196,21 @@ fn detail(state: &State) -> String {
         ),
         State::Label(s) => s.clone(),
         State::Estimated { .. } | State::ProXReading { .. } => state.readable(),
+        // Seule la trame du connecteur JBL engendre cette variante. Le nom
+        // Bluetooth peut changer et le lien courant peut disparaître du cache.
+        State::JblFlip3 {
+            percent: 0..=100, ..
+        } => state.readable(),
         State::Offline => "Déconnecté".into(),
+        State::Cached { value, observed_at }
+            if matches!(value.as_ref(), State::JblFlip3 { .. }) =>
+        {
+            format!(
+                "Déconnecté\nDernière mesure du {} · {}",
+                crate::model::observed_datetime(*observed_at),
+                detail(value)
+            )
+        }
         State::Cached { value, observed_at } => format!(
             "Déconnecté\nDernière mesure à {} · {}",
             crate::model::observed_time(*observed_at),
@@ -959,6 +973,68 @@ mod tests {
             assert!(tip.contains(field));
         }
         assert!(tip.encode_utf16().count() < 128);
+    }
+    #[test]
+    fn flip3_tip_has_reported_percent_and_its_five_step_representation() {
+        for (n, k) in [
+            (0, 0),
+            (1, 1),
+            (20, 1),
+            (21, 2),
+            (40, 2),
+            (41, 3),
+            (60, 3),
+            (61, 4),
+            (80, 4),
+            (81, 5),
+            (100, 5),
+        ] {
+            let item = choice_item(
+                99,
+                "JBL Flip 3",
+                true,
+                Kind::Speaker,
+                State::JblFlip3 {
+                    percent: n,
+                    charging: false,
+                },
+            );
+            let tip = extra_tip(Kind::Speaker, &item.device.sample);
+            assert!(tip.starts_with(&format!("JBL Flip 3 · {n} % · {k}/5")));
+            assert!(tip.contains("sur batterie"));
+            assert!(!tip.contains('≈'));
+        }
+        let generic = choice_item(99, "JBL Flip 3", true, Kind::Speaker, State::Percent(60));
+        assert!(!extra_tip(Kind::Speaker, &generic.device.sample).contains("/5"));
+        let now = State::JblFlip3 {
+            percent: 10,
+            charging: true,
+        };
+        assert!(detail(&now).contains("en charge"));
+        let t = 1770000000;
+        let cached = Sample {
+            name: "Enceinte du salon".into(),
+            link: "Absent de l’inventaire Windows".into(),
+            state: State::Cached {
+                value: Box::new(now),
+                observed_at: t,
+            },
+        };
+        let tip = extra_tip(Kind::Speaker, &cached);
+        for field in [
+            "Déconnecté",
+            "Dernière mesure",
+            &crate::model::observed_datetime(t),
+            "10 % · 1/5",
+            "en charge",
+        ] {
+            assert!(tip.contains(field));
+        }
+        assert!(!detail(&State::JblFlip3 {
+            percent: 101,
+            charging: false
+        })
+        .contains("/5"));
     }
     #[test]
     fn native_icons_are_created_at_standard_dpis() {

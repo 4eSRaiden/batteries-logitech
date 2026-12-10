@@ -6,7 +6,7 @@ Suis ta souris et ton casque Logitech près de l’horloge et ajoute les accesso
 
 ## Installer
 
-1. Télécharge l’archive Windows x64 depuis la [dernière version](https://github.com/4eSRaiden/batteries-logitech/releases/latest) et extrais-la.
+1. Télécharge l’archive Windows x64 depuis la [dernière version](https://github.com/RaidenIvy/batteries-logitech/releases/latest) et extrais-la.
 2. Double-clique sur `BatteriesLogitech.exe`. Il s’installe pour ton compte, sans droits administrateur ni installation de Rust. Une seule instance tourne par session, sans console.
 3. Si Windows replie une icône, fais-la glisser du chevron vers l’horloge. L’utilitaire conserve les deux identifiants historiques et attribue aux accessoires un identifiant stable.
 
@@ -46,6 +46,14 @@ Deux modèles disposent d’une lecture USB dédiée via le protocole Logitech H
 | Casque PRO X Wireless Gaming Headset | Récepteur LIGHTSPEED `046D:0ABA` | Tension et état de charge. Estimation du pourcentage sur batterie. |
 
 L’option **Estimer le % du casque**, activée par défaut, utilise le profil de décharge de ce modèle installé localement par Logitech G HUB. G HUB peut rester fermé. Si la tension sort de la plage du profil, si celui-ci manque ou est invalide, les volts restent affichés. L’estimation dépend notamment de l’usure de la batterie. Décoche l’option pour revenir aux volts.
+
+### JBL Flip 3 en Bluetooth classique
+
+Dans **Appareils supplémentaires**, coche **JBL Flip 3**. Si Windows ne fournit pas la batterie, l’utilitaire peut interroger directement cette enceinte connectée via son port série Bluetooth (SPP). Cette lecture dédiée vise la Flip 3 d’origine. Les Flip 3 SE, Essential et autres générations ne sont pas couvertes par ce lecteur.
+
+L’icône affiche le pourcentage envoyé par l’enceinte. Le survol indique aussi son équivalent en cinq barres et l’état de charge. Par exemple, un relevé de 60 % donne **3/5**. Les barres sont une représentation du pourcentage par tranches de 20 points. Le logiciel ne prétend pas lire individuellement les cinq voyants physiques. Une déconnexion conserve la dernière mesure selon la règle habituelle des trois heures. Une réponse absente, tronquée ou non reconnue ne crée pas de mesure.
+
+L’utilitaire envoie seulement la demande d’information, puis ferme le port. Il ne s’appaire pas à nouveau, ne change aucun réglage audio et ne met pas à jour le micrologiciel. La [liste des transports d’OpenJBL](https://github.com/NiceDayZc/openjbl/blob/a5f14180233b0885bbc85ad511f5c55b1906a126/docs/SUPPORTED_MODELS.md) identifie le port série pour ce modèle. Le [lecteur du champ batterie dans ConnectPlus](https://github.com/pembem22/connect-plus/blob/23e091107be88f8d02987006f3056e25f50ee7c8/app/src/main/java/me/andreww7985/connectplus/bluetooth/BluetoothProtocol.kt#L100-L105) documente la valeur reçue. Le lecteur Rust de ce dépôt est une implémentation indépendante.
 
 ## Mettre à jour ou désinstaller
 

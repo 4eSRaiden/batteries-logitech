@@ -107,9 +107,15 @@ fn valid_text(s: &str) -> bool {
                 || matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
 }
-fn measurement(s: &State) -> bool {
+fn is_flip3(kind: Kind, name: &str) -> bool {
+    kind == Kind::Speaker && name.trim().eq_ignore_ascii_case("JBL Flip 3")
+}
+fn measurement(s: &State, is_flip3: bool) -> bool {
     match s {
         State::Percent(0..=100) | State::Voltage(1..) => true,
+        State::JblFlip3 {
+            percent: 0..=100, ..
+        } => is_flip3,
         State::Label(v) => valid_text(v),
         _ => false,
     }
@@ -125,6 +131,14 @@ fn parse_value(t: &str, v: &str) -> Option<State> {
             .filter(|n| *n <= 100)
             .map(State::Percent),
         "V" => v.parse::<u16>().ok().filter(|n| *n > 0).map(State::Voltage),
+        "JB" | "JC" => v
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 100)
+            .map(|percent| State::JblFlip3 {
+                percent,
+                charging: t == "JC",
+            }),
         "L" if valid_text(v) => Some(State::Label(v.into())),
         _ => None,
     }
@@ -149,7 +163,7 @@ fn entry_from_line(s: &str) -> Option<Entry> {
     let last = at
         .parse()
         .ok()
-        .zip(parse_value(tag, data))
+        .zip(parse_value(tag, data).filter(|s| measurement(s, is_flip3(kind, name))))
         .map(|(at, value)| Measured { at, value });
     let device = Device {
         id,
@@ -250,6 +264,8 @@ impl Catalog {
             if let Some(old) = previous.remove(&d.id) {
                 self.entries.insert(d.id, old);
             }
+            // Vérifier le modèle observé avant de restaurer un éventuel nom de secours.
+            let jbl = is_flip3(d.kind, &d.sample.name);
             if !valid_text(&d.sample.name) {
                 d.sample.name = self
                     .entries
@@ -261,7 +277,7 @@ impl Catalog {
                 d.sample.link = String::new();
             }
             if !(matches!(d.sample.state, State::Offline | State::Unavailable)
-                || measurement(&d.sample.state))
+                || measurement(&d.sample.state, jbl))
             {
                 d.sample.state = State::Unavailable;
             }
@@ -273,7 +289,15 @@ impl Catalog {
             if e.pinned && (e.device.kind != d.kind || e.device.sample.name != d.sample.name) {
                 self.dirty = true;
             }
-            if measurement(&d.sample.state) {
+            if e.last
+                .as_ref()
+                .is_some_and(|m| matches!(m.value, State::JblFlip3 { .. }))
+                && !is_flip3(d.kind, &d.sample.name)
+            {
+                e.last = None;
+                self.dirty |= e.pinned;
+            }
+            if measurement(&d.sample.state, jbl) {
                 let new = Measured {
                     value: d.sample.state.clone(),
                     at: now,
@@ -355,6 +379,15 @@ impl Catalog {
                 write!(out, "{:032x}\t{}\t{}\t", d.id, d.kind.code(), d.sample.name)?;
                 match e.last.as_ref().map(|m| (m.at, &m.value)) {
                     Some((at, State::Percent(p))) => writeln!(out, "{at}\tP\t{p}")?,
+                    Some((at, State::JblFlip3 { percent, charging }))
+                        if is_flip3(d.kind, &d.sample.name) && *percent <= 100 =>
+                    {
+                        writeln!(
+                            out,
+                            "{at}\t{}\t{percent}",
+                            if *charging { "JC" } else { "JB" }
+                        )?
+                    }
                     Some((at, State::Voltage(v))) => writeln!(out, "{at}\tV\t{v}")?,
                     Some((at, State::Label(s))) => writeln!(out, "{at}\tL\t{s}")?,
                     _ => writeln!(out, "-\t-\t-")?,
@@ -416,6 +449,110 @@ mod tests {
     }
     fn state(c: &Catalog, now: u64) -> State {
         c.items(now).first().unwrap().device.sample.state.clone()
+    }
+    fn speaker(name: &str, state: State) -> Device {
+        Device {
+            kind: Kind::Speaker,
+            ..dev(73, name, state)
+        }
+    }
+
+    #[test]
+    fn flip3_garde_la_valeur_exacte_le_bit_charge_et_la_date_sur_disque() {
+        let d = Scratch::new();
+        for (i, (percent, charging)) in [
+            (0, false),
+            (0, true),
+            (60, false),
+            (60, true),
+            (100, false),
+            (100, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 300 + i as u64;
+            let value = State::JblFlip3 { percent, charging };
+            let mut c = Catalog::load(&d.0);
+            c.apply(inv(vec![speaker("JBL Flip 3", value.clone())], true), t);
+            c.set_pinned(73, true).unwrap();
+            assert_eq!(state(&c, t), value);
+            c.save(&d.0).unwrap();
+            let expected = format!("\t{t}\t{}\t{percent}", if charging { "JC" } else { "JB" });
+            assert!(fs::read_to_string(d.0.join(FILE))
+                .unwrap()
+                .lines()
+                .any(|l| l.ends_with(&expected)));
+            let mut r = Catalog::load(&d.0);
+            assert_eq!(state(&r, t + 1), State::Unavailable);
+            r.apply(inv(vec![], true), t + 1);
+            assert_eq!(
+                state(&r, t + TTL - 1),
+                State::Cached {
+                    value: Box::new(value),
+                    observed_at: t
+                }
+            );
+            assert_eq!(state(&r, t + TTL), State::Offline);
+        }
+    }
+
+    #[test]
+    fn flip3_refuse_mesure_invalide_estimation_autre_type_et_autre_modele() {
+        let d = Scratch::new();
+        let j = State::JblFlip3 {
+            percent: 60,
+            charging: false,
+        };
+        for device in [
+            speaker("JBL Flip 3 SE", j.clone()),
+            dev(73, "JBL Flip 3", j.clone()),
+            speaker(
+                "JBL Flip 3",
+                State::JblFlip3 {
+                    percent: 101,
+                    charging: true,
+                },
+            ),
+            speaker(
+                "JBL Flip 3",
+                State::Estimated {
+                    percent: 60,
+                    mv: 3800,
+                },
+            ),
+        ] {
+            let mut c = Catalog::default();
+            c.apply(inv(vec![device], true), 10);
+            assert_eq!(state(&c, 10), State::Unavailable);
+            c.set_pinned(73, true).unwrap();
+            c.apply(inv(vec![], true), 12);
+            assert_eq!(state(&c, 12), State::Offline);
+        }
+        for (kind, name, tag, data) in [
+            ("S", "JBL Flip 4", "JC", "45"),
+            ("K", "JBL Flip 3", "JB", "0"),
+            ("S", "JBL Flip 3", "JC", "255"),
+        ] {
+            fs::write(
+                d.0.join(FILE),
+                format!("{HEADER}\n{:032x}\t{kind}\t{name}\t10\t{tag}\t{data}\n", 73),
+            )
+            .unwrap();
+            let mut c = Catalog::load(&d.0);
+            assert_eq!(c.pinned_ids(), vec![73]);
+            c.apply(inv(vec![], true), 11);
+            assert_eq!(state(&c, 11), State::Offline);
+        }
+        // Une autre identité commerciale sous le même id ne récupère pas l'ancienne mesure JBL.
+        let mut c = Catalog::default();
+        c.apply(inv(vec![speaker("JBL Flip 3", j)], true), 10);
+        c.set_pinned(73, true).unwrap();
+        c.apply(
+            inv(vec![speaker("Autre enceinte", State::Offline)], true),
+            11,
+        );
+        assert_eq!(state(&c, 11), State::Offline);
     }
     #[test]
     fn remplacement_d_un_inventaire_sature_et_priorite_aux_epingles() {

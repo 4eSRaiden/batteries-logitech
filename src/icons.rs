@@ -15,7 +15,11 @@ fn measured(mut s: &State) -> &State {
 
 fn label(state: &State, side: usize) -> String {
     match measured(state) {
-        State::Percent(n) | State::Estimated { percent: n, .. } if *n <= 100 => {
+        State::Percent(n)
+        | State::Estimated { percent: n, .. }
+        | State::JblFlip3 { percent: n, .. }
+            if *n <= 100 =>
+        {
             if *n < 10 || (*n < 100 && side >= 24) || side >= 32 {
                 format!("{n}%")
             } else {
@@ -208,6 +212,10 @@ fn frame(slot: usize, state: &State, side: usize, above: bool) -> Vec<u32> {
     if matches!(
         state,
         State::Percent(0..=20)
+            | State::JblFlip3 {
+                percent: 0..=20,
+                charging: false
+            }
             | State::Estimated {
                 percent: 0..=20,
                 ..
@@ -541,6 +549,42 @@ mod tests {
                 assert!(live.contains(&0xff681f29));
                 assert!(saved.contains(&AMBER));
                 assert!(!saved.contains(&0xff681f29));
+            }
+        }
+    }
+
+    #[test]
+    fn flip3_keeps_native_digits_and_only_warns_live_on_battery() {
+        for side in [16, 20, 24, 32] {
+            for percent in [0, 1, 19, 20, 21, 60, 99, 100] {
+                let raw = State::JblFlip3 {
+                    percent,
+                    charging: false,
+                };
+                let chg = State::JblFlip3 {
+                    percent,
+                    charging: true,
+                };
+                let fresh = raster(4, &raw, side);
+                assert_eq!(fresh, raster(4, &State::Percent(percent), side));
+                let charged = raster(4, &chg, side);
+                assert!(!charged.contains(&0xff681f29));
+                assert!(!charged.contains(&APPROX_COLOR));
+                // Même masque de chiffres, même lorsque la couleur de fond change.
+                assert_eq!(
+                    fresh.iter().map(|&p| p == INK).collect::<Vec<_>>(),
+                    charged.iter().map(|&p| p == INK).collect::<Vec<_>>()
+                );
+                let cached = raster(
+                    4,
+                    &State::Cached {
+                        value: Box::new(raw),
+                        observed_at: 20,
+                    },
+                    side,
+                );
+                assert!(cached.contains(&AMBER));
+                assert!(!cached.contains(&0xff681f29));
             }
         }
     }

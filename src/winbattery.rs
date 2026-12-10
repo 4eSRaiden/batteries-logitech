@@ -170,6 +170,7 @@ struct Group {
     virtual_device: bool,
     usb_root_name: String,
     radio: Option<usize>,
+    flip3: bool,
 }
 fn radio_role(id: &str) -> Option<usize> {
     let hardware = id.strip_prefix("USB\\")?.split('\\').next()?;
@@ -353,6 +354,7 @@ fn pnp() -> (BTreeMap<u128, Group>, bool) {
         let bus = string(&DEVPKEY_Device_BusReportedDeviceDesc);
         let class = string(&DEVPKEY_Device_Class);
         let hw = string(&DEVPKEY_Device_HardwareIds).to_uppercase();
+        g.flip3 |= crate::jbl::flip3_hardware_id(&id) || crate::jbl::flip3_hardware_id(&hw);
         g.logitech |= has_vendor(&id)
             || has_vendor(&hw)
             || branded(&friendly)
@@ -410,7 +412,7 @@ fn pnp() -> (BTreeMap<u128, Group>, bool) {
     (groups, complete)
 }
 
-fn timed<T: RuntimeType + 'static>(
+pub(crate) fn timed<T: RuntimeType + 'static>(
     until: Instant,
     op: impl FnOnce() -> windows::core::Result<IAsyncOperation<T>>,
 ) -> Option<T> {
@@ -645,6 +647,21 @@ struct Candidate {
     radio: Option<usize>,
     rank: u8,
     gatt: Option<HSTRING>,
+    jbl: Option<HSTRING>,
+}
+fn direct_endpoint(
+    le: bool,
+    connected: Option<bool>,
+    native: Option<u8>,
+    name: &str,
+    identified: bool,
+    kind: Kind,
+) -> bool {
+    !le && connected == Some(true)
+        && native.is_none()
+        && name.eq_ignore_ascii_case("JBL Flip 3")
+        && identified
+        && kind == Kind::Speaker
 }
 fn inspect_bt(
     di: &DeviceInformation,
@@ -711,6 +728,14 @@ fn inspect_bt(
         Some(true) => native.map(State::Percent).unwrap_or(State::Unavailable),
         None => State::Unavailable,
     };
+    let direct = direct_endpoint(
+        le,
+        connected,
+        native,
+        &name,
+        g.is_some_and(|group| group.flip3),
+        kind,
+    );
     Some(Candidate {
         id: physical_id,
         address,
@@ -738,7 +763,8 @@ fn inspect_bt(
         default_role: is_logi.then(|| role(kind)).flatten(),
         radio: None,
         rank,
-        gatt: (le && rank == 4).then_some(endpoint),
+        gatt: (le && rank == 4).then(|| endpoint.clone()),
+        jbl: direct.then_some(endpoint),
     })
 }
 fn selector(le: bool) -> Option<HSTRING> {
@@ -806,6 +832,7 @@ fn usb(id: u128, g: &Group, cache: &mut Containers, pinned: &[u128]) -> Option<C
         radio: g.radio,
         rank: if level.is_some() { 6 } else { 1 },
         gatt: None,
+        jbl: None,
     })
 }
 fn dedup(mut all: Vec<Candidate>, pinned: &[u128]) -> BTreeMap<u128, Candidate> {
@@ -835,6 +862,9 @@ fn dedup(mut all: Vec<Candidate>, pinned: &[u128]) -> BTreeMap<u128, Candidate> 
             if previous.gatt.is_none() {
                 previous.gatt = c.gatt
             }
+            if previous.jbl.is_none() {
+                previous.jbl = c.jbl;
+            }
             previous.default_role = previous.default_role.or(c.default_role);
             previous.radio = previous.radio.or(c.radio);
             if previous.kind == Kind::Other && c.kind != Kind::Other {
@@ -845,6 +875,49 @@ fn dedup(mut all: Vec<Candidate>, pinned: &[u128]) -> BTreeMap<u128, Candidate> 
         }
     }
     result
+}
+fn jbl_targets(all: &BTreeMap<u128, Candidate>, pinned: &[u128], after: Option<u128>) -> Vec<u128> {
+    let ids = all
+        .values()
+        .filter(|c| {
+            pinned.contains(&c.id)
+                && c.rank == 4
+                && c.jbl.is_some()
+                && matches!(c.sample.state, State::Unavailable)
+        })
+        .map(|c| c.id)
+        .collect();
+    rotate_after(ids, after)
+}
+fn resolve_jbl(
+    all: &mut BTreeMap<u128, Candidate>,
+    pinned: &[u128],
+    last: &mut Option<u128>,
+    mut query: impl FnMut(&HSTRING, Instant) -> Option<crate::jbl::Reading>,
+) {
+    // Shared for the entire scan, including service lookup, connection and I/O.
+    // One exchange per selected physical device, at most two devices per scan.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for id in jbl_targets(all, pinned, *last).into_iter().take(2) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        *last = Some(id);
+        let c = all.get_mut(&id).unwrap();
+        if let Some(v) = c
+            .jbl
+            .as_ref()
+            .and_then(|endpoint| query(endpoint, deadline.min(now + Duration::from_secs(2))))
+        {
+            c.sample.state = State::JblFlip3 {
+                percent: v.percent,
+                charging: v.charging,
+            };
+            c.sample.link = "Bluetooth · JBL direct".into();
+            c.rank = 7;
+        }
+    }
 }
 fn rotate_after(mut ids: Vec<u128>, last: Option<u128>) -> Vec<u128> {
     // ids inherit BTreeMap order. If a previously slow device disappears, resume
@@ -937,6 +1010,12 @@ fn gather(
             .map(|c| c.id)
     });
     read_selected(&mut all, &best, pinned, query);
+    // Windows and a standard BLE Battery Service always have priority. Concurrent
+    // refreshes coalesce; there is no second writer to the speaker's serial port.
+    static LAST_JBL: Mutex<Option<u128>> = Mutex::new(None);
+    if let Ok(mut cursor) = LAST_JBL.try_lock() {
+        resolve_jbl(&mut all, pinned, &mut cursor, crate::jbl::read);
+    }
     let ids = PrimaryIds {
         windows: std::array::from_fn(|r| {
             best[r].filter(|id| all.get(id).is_some_and(|c| c.identity_quality > 0))
@@ -1018,6 +1097,7 @@ fn remember(names: &mut NamesByRole, found: Option<Vec<Candidate>>, le: bool) ->
                 radio: None,
                 rank: 3,
                 gatt: None,
+                jbl: None,
             })
         })
         .collect()
@@ -1167,6 +1247,7 @@ mod tests {
             radio: None,
             rank,
             gatt: (rank == 4).then(|| HSTRING::from("LE")),
+            jbl: None,
         }
     }
     #[test]
@@ -1306,6 +1387,66 @@ mod tests {
         assert_eq!(parent.or_else(|| children.value()), Some(55));
     }
     #[test]
+    fn jbl_gate_requires_known_hardware_classic_connection_and_no_windows_level() {
+        let exact = "JBL Flip 3";
+        let sp = Kind::Speaker;
+        assert!(direct_endpoint(false, Some(true), None, exact, true, sp));
+        for (le, con, batt, name, known, kind) in [
+            (true, Some(true), None, exact, true, sp),
+            (false, None, None, exact, true, sp),
+            (false, Some(false), None, exact, true, sp),
+            (false, Some(true), Some(0), exact, true, sp),
+            (false, Some(true), None, "JBL Flip 4", true, sp),
+            (false, Some(true), None, exact, false, sp),
+            (false, Some(true), None, exact, true, Kind::Headset),
+        ] {
+            assert!(!direct_endpoint(le, con, batt, name, known, kind))
+        }
+    }
+    #[test]
+    fn jbl_queries_only_pins_after_standard_sources_and_rotates_with_a_limit() {
+        let mut all = BTreeMap::new();
+        for id in 1..=7 {
+            let mut c = candidate(id, "JBL Flip 3", Kind::Speaker, 4, None);
+            c.jbl = Some(HSTRING::from(id.to_string()));
+            all.insert(id, c);
+        }
+        all.get_mut(&1).unwrap().sample.state = State::Percent(25);
+        all.get_mut(&1).unwrap().rank = 7; // Windows
+        all.get_mut(&2).unwrap().sample.state = State::Percent(0);
+        all.get_mut(&2).unwrap().rank = 7; // BLE
+        all.get_mut(&3).unwrap().rank = 2;
+        all.get_mut(&3).unwrap().sample.state = State::Offline;
+        let pins = [1, 2, 3, 4, 5, 6]; // 7 unpinned
+        let mut cb = Vec::new();
+        let mut last = None;
+        resolve_jbl(&mut all, &pins, &mut last, |endpoint, _| {
+            cb.push(endpoint.to_string());
+            None
+        });
+        assert_eq!(cb, ["4", "5"]);
+        assert_eq!(all[&4].sample.state, State::Unavailable);
+        cb.clear();
+        resolve_jbl(&mut all, &pins, &mut last, |endpoint, _| {
+            cb.push(endpoint.to_string());
+            Some(crate::jbl::Reading {
+                percent: 60,
+                charging: false,
+            })
+        });
+        assert_eq!(cb, ["6", "4"]);
+        assert_eq!(
+            all[&6].sample.state,
+            State::JblFlip3 {
+                percent: 60,
+                charging: false
+            }
+        );
+        assert_eq!(all[&1].sample.state, State::Percent(25));
+        assert_eq!(all[&2].sample.state, State::Percent(0));
+        assert_eq!(all[&3].sample.state, State::Offline);
+    }
+    #[test]
     fn read_schedule_rotates_after_timeouts_and_removals() {
         assert_eq!(rotate_after(vec![2, 6, 9, 13], Some(6)), vec![9, 13, 2, 6]);
         assert_eq!(rotate_after(vec![2, 9, 13], Some(6)), vec![9, 13, 2]);
@@ -1414,9 +1555,9 @@ mod tests {
                             .and_then(|id| {
                                 container_info(&id, Instant::now() + Duration::from_secs(2))
                             });
-                    println!("{name} · {} · IsConnected={:?} · charge endpoint={:?}, conteneur={:?}, enfants={:?}, conflit={}",
+                    println!("{name} · {} · IsConnected={:?} · charge endpoint={:?}, conteneur={:?}, enfants={:?}, conflit={}, matériel JBL Flip 3={}",
                         if le {"LE"}else{"Classic"},prop(&d,CONNECTED).and_then(|p|p.GetBoolean().ok()),device_life(&d),
-                        container.as_ref().and_then(device_life),physical.and_then(|(_,g)|g.levels.value()),physical.is_some_and(|(_,g)|g.levels.conflict));
+                        container.as_ref().and_then(device_life),physical.and_then(|(_,g)|g.levels.value()),physical.is_some_and(|(_,g)|g.levels.conflict),physical.is_some_and(|(_,g)|g.flip3));
                 }
             }
         }
