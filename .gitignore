@@ -5,6 +5,7 @@
 *.part
 etat.txt
 mesures.tsv
+appareils-epingles.tsv
 affichage-casque.txt
 pro_x_wireless_headset_battery.xml
 .env

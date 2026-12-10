@@ -2,6 +2,7 @@
 
 mod calibration;
 mod estimate;
+mod extras;
 mod history;
 mod model;
 mod receiver;
@@ -13,7 +14,10 @@ pub use model::{Sample, State};
 use std::{
     env, fs, io,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
@@ -25,9 +29,65 @@ use windows_sys::Win32::{
 static LAST: Mutex<Option<[Sample; 2]>> = Mutex::new(None);
 static DISPLAY_INPUT: Mutex<Option<([Sample; 2], SYSTEMTIME)>> = Mutex::new(None);
 static HISTORY: OnceLock<Mutex<history::History>> = OnceLock::new();
+static CATALOG: OnceLock<Mutex<extras::Catalog>> = OnceLock::new();
+static INVENTORY_COMPLETE: AtomicBool = AtomicBool::new(false);
 
-fn collect() -> [Sample; 2] {
-    let mut win = winbattery::scan();
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn catalog() -> &'static Mutex<extras::Catalog> {
+    CATALOG.get_or_init(|| {
+        Mutex::new(
+            session::directory()
+                .map(|d| extras::Catalog::load(&d))
+                .unwrap_or_default(),
+        )
+    })
+}
+pub(crate) fn extra_items() -> Vec<extras::Item> {
+    catalog()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .items(unix_now())
+}
+pub(crate) fn set_extra_pinned(id: u128, on: bool) -> Result<(), String> {
+    let dir = session::directory().map_err(|e| e.to_string())?;
+    let mut c = catalog().lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = c.clone();
+    next.set_pinned(id, on)?;
+    next.save(&dir)
+        .map_err(|e| format!("Impossible d’enregistrer ce choix. {e}"))?;
+    *c = next;
+    drop(c);
+    // Keep on-demand diagnostics in sync even when unpinning does not trigger a scan.
+    let _ = current_display();
+    Ok(())
+}
+struct Primary {
+    samples: [Sample; 2],
+    ids: [Option<u128>; 2],
+    from_radio: [bool; 2],
+}
+fn collect(save_extra: bool) -> Primary {
+    // Never hold the selection lock while a device is answering.
+    let pinned = catalog()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pinned_ids();
+    let (mut win, inventory, identities) = winbattery::scan_identified(&pinned);
+    {
+        let mut c = catalog().lock().unwrap_or_else(|e| e.into_inner());
+        INVENTORY_COMPLETE.store(inventory.complete, Ordering::Release);
+        c.apply(inventory, unix_now());
+        if save_extra {
+            if let Ok(d) = session::directory() {
+                let _ = c.save(&d);
+            }
+        }
+    }
     let needed = std::array::from_fn(|i| model::needs_receiver(win[i].as_ref()));
     let mut radio = if needed.iter().any(|b| *b) {
         receiver::scan(needed)
@@ -35,16 +95,25 @@ fn collect() -> [Sample; 2] {
         [None, None]
     };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let next = std::array::from_fn(|i| {
-        model::select(
+    let chosen: [model::Chosen; 2] = std::array::from_fn(|i| {
+        model::select_identified(
             i,
             win[i].take(),
             radio[i].take(),
             last.as_ref().map(|s| &s[i]),
+            identities.windows[i],
+            identities.radio[i],
         )
     });
-    *last = Some(next.clone());
-    next
+    let ids = chosen.each_ref().map(|c| c.id);
+    let from_radio = chosen.each_ref().map(|c| c.from_radio);
+    let samples = chosen.map(|c| c.sample);
+    *last = Some(samples.clone());
+    Primary {
+        samples,
+        ids,
+        from_radio,
+    }
 }
 
 fn local_time() -> SYSTEMTIME {
@@ -65,10 +134,37 @@ fn report(s: &[Sample; 2], now: SYSTEMTIME) -> String {
             sample.link
         ));
     }
+    text.push_str("\r\nAppareils supplémentaires\r\n");
+    let items = extra_items();
+    if items.is_empty() {
+        text.push_str("  Aucun accessoire supplémentaire détecté.\r\n");
+    }
+    if !INVENTORY_COMPLETE.load(Ordering::Acquire) {
+        text.push_str("  Inventaire Windows partiel.\r\n");
+    }
+    for i in items {
+        let s = i.device.sample;
+        text.push_str(&format!(
+            "  [{}] {} · {} · {} · {}\r\n",
+            if i.pinned {
+                "épinglé"
+            } else {
+                "disponible dans le menu"
+            },
+            s.name,
+            i.device.kind.label(),
+            s.state.readable(),
+            s.link
+        ));
+    }
     text
 }
 fn refresh() -> [Sample; 2] {
-    let mut s = collect();
+    let Primary {
+        samples: mut s,
+        ids,
+        from_radio,
+    } = collect(true);
     if let Ok(d) = session::directory() {
         let history = HISTORY.get_or_init(|| Mutex::new(history::History::load(&d)));
         let mut history = history.lock().unwrap_or_else(|e| e.into_inner());
@@ -76,7 +172,14 @@ fn refresh() -> [Sample; 2] {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        s = history.apply(s, now);
+        for i in 0..2 {
+            if from_radio[i] && s[i].name == ["PRO X SUPERLIGHT", model::PRO_X_NAME][i] {
+                if let Some(id) = ids[i] {
+                    history.bind_legacy_if_unique(i, id, &s[i].name);
+                }
+            }
+        }
+        s = history.apply_identified(s, now, ids);
         let _ = history.save(&d);
     }
     *DISPLAY_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some((s.clone(), local_time()));
@@ -117,7 +220,7 @@ fn run() -> io::Result<()> {
         [arg, file] if arg == "--diagnostic" => {
             // Une deuxième sonde ne doit pas interférer avec le dialogue radio en cours.
             if let Some(_instance) = session::lock("Session")? {
-                let mut s = collect();
+                let mut s = collect(false).samples;
                 estimate::project(&mut s);
                 return fs::write(Path::new(file), report(&s, local_time()));
             }

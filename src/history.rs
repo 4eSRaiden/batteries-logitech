@@ -19,6 +19,8 @@ const ROLES: [&str; 2] = ["Souris Logitech", "Casque Logitech"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Entry {
+    id: Option<u128>,
+    legacy: bool,
     name: String,
     at: u64,
     value: State,
@@ -90,6 +92,17 @@ impl History {
                 let kind = fields.next()?;
                 let value = fields.next()?;
                 let name = fields.next()?;
+                // Les cinq champs de la 1.2 ne différenciaient pas les homonymes.
+                // Le marqueur v1 préserve cette provenance si l'autre rôle est réécrit.
+                let (id, legacy) = match fields.next() {
+                    None | Some("v1") => (None, true),
+                    Some("-") => (None, false),
+                    Some(hex) if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => (
+                        Some(u128::from_str_radix(hex, 16).ok().filter(|n| *n != 0)?),
+                        false,
+                    ),
+                    _ => return None,
+                };
                 if fields.next().is_some() || !text_ok(name) || eq_name(name, ROLES[role]) {
                     return None;
                 }
@@ -110,6 +123,8 @@ impl History {
                     _ => return None,
                 };
                 real(&value).then(|| Entry {
+                    id,
+                    legacy,
                     name: name.to_owned(),
                     at,
                     value,
@@ -122,9 +137,48 @@ impl History {
         history
     }
 
-    pub fn apply(&mut self, mut raw: [Sample; 2], now: u64) -> [Sample; 2] {
+    /// Le collecteur doit avoir confirmé l'unicité du récepteur du modèle
+    /// lors de CE relevé HID++. Ne jamais appeler sur la seule foi d'un nom.
+    pub fn bind_legacy_if_unique(&mut self, role: usize, id: u128, name: &str) {
+        let expected = match role {
+            0 => "PRO X SUPERLIGHT",
+            1 => PRO_X_NAME,
+            _ => return,
+        };
+        if id == 0 || !eq_name(name, expected) {
+            return;
+        }
+        if let Some(e) = &mut self.slots[role] {
+            if e.legacy && e.id.is_none() && eq_name(&e.name, name) {
+                e.id = Some(id);
+                e.legacy = false;
+                self.dirty = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn apply(&mut self, raw: [Sample; 2], now: u64) -> [Sample; 2] {
+        self.apply_identified(raw, now, [None, None])
+    }
+    pub fn apply_identified(
+        &mut self,
+        mut raw: [Sample; 2],
+        now: u64,
+        ids: [Option<u128>; 2],
+    ) -> [Sample; 2] {
         for (role, s) in raw.iter_mut().enumerate() {
             let slot = &mut self.slots[role];
+            let id = ids[role].filter(|n| *n != 0);
+            if slot
+                .as_ref()
+                .and_then(|e| e.id)
+                .zip(id)
+                .is_some_and(|(a, b)| a != b)
+            {
+                *slot = None;
+                self.dirty = true;
+            }
             if matches!(s.state, State::ProXReading { .. })
                 && (role != 1 || !eq_name(&s.name, PRO_X_NAME))
             {
@@ -152,6 +206,9 @@ impl History {
             }
             if real(&s.state) && text_ok(&s.name) && !eq_name(&s.name, ROLES[role]) {
                 let new = Entry {
+                    // Une nouvelle mesure sans identité n'hérite pas de l'ancien id.
+                    id,
+                    legacy: false,
                     name: s.name.clone(),
                     at: now,
                     value: s.state.clone(),
@@ -161,7 +218,13 @@ impl History {
                     self.dirty = true;
                 }
             } else if matches!(s.state, State::Offline) {
-                if let Some(e) = slot {
+                // Une disparition générale peut afficher le dernier appareil de ce rôle.
+                // Une attribution à une identité nouvelle exige la même identité connue.
+                let disappearance = id.is_none() && s.link == ABSENT;
+                if let Some(e) = slot
+                    .as_ref()
+                    .filter(|e| disappearance || (!e.legacy && e.id == id))
+                {
                     s.name = e.name.clone();
                     s.state = State::Cached {
                         value: Box::new(e.value.clone()),
@@ -200,7 +263,14 @@ impl History {
                     ),
                     _ => continue,
                 };
-                writeln!(out, "{i}\t{}\t{kind}\t{v}\t{}", e.at, e.name)?;
+                let id = e.id.map(|v| format!("{v:032x}")).unwrap_or_else(|| {
+                    if e.legacy {
+                        "v1".into()
+                    } else {
+                        "-".into()
+                    }
+                });
+                writeln!(out, "{i}\t{}\t{kind}\t{v}\t{}\t{id}", e.at, e.name)?;
             }
             out.sync_all()?;
         }
@@ -435,6 +505,143 @@ mod tests {
         assert_eq!(read[1].state, State::Offline);
     }
     #[test]
+    fn two_equal_names_never_share_measurements_across_restarts() {
+        let d = Scratch::new();
+        let mut h = History::default();
+        h.apply_identified(
+            samples(State::Percent(80), State::Unavailable),
+            100,
+            [Some(2), None],
+        );
+        h.save(&d.0).unwrap();
+        let mut r = History::load(&d.0);
+        let b = r.apply_identified(
+            samples(State::Offline, State::Unavailable),
+            101,
+            [Some(1), None],
+        );
+        assert_eq!(b[0].state, State::Offline);
+        r.save(&d.0).unwrap();
+        assert_eq!(
+            History::load(&d.0).apply_identified(
+                samples(State::Offline, State::Unavailable),
+                102,
+                [Some(2), None]
+            )[0]
+            .state,
+            State::Offline
+        );
+    }
+    #[test]
+    fn confirmed_absence_and_same_device_return() {
+        let d = Scratch::new();
+        let mut h = History::default();
+        h.apply_identified(
+            samples(State::Percent(61), State::Unavailable),
+            200,
+            [Some(3), None],
+        );
+        let mut none = samples(State::Offline, State::Unavailable);
+        none[0].name = ROLES[0].into();
+        none[0].link = ABSENT.into();
+        assert_eq!(
+            h.apply_identified(none, 210, [None, None])[0].state,
+            cached(State::Percent(61), 200)
+        );
+        h.save(&d.0).unwrap();
+        let mut r = History::load(&d.0);
+        assert_eq!(
+            r.apply_identified(
+                samples(State::Offline, State::Offline),
+                235,
+                [Some(3), None]
+            )[0]
+            .state,
+            cached(State::Percent(61), 200)
+        );
+        assert_eq!(
+            r.apply_identified(
+                samples(State::Percent(67), State::Offline),
+                241,
+                [Some(3), None]
+            )[0]
+            .state,
+            State::Percent(67)
+        );
+        assert_eq!(
+            r.apply_identified(
+                samples(State::Offline, State::Offline),
+                243,
+                [Some(3), None]
+            )[0]
+            .state,
+            cached(State::Percent(67), 241)
+        );
+        // Une autre mesure valide mais sans identité remplace l'ancienne sans son id.
+        r.apply_identified(
+            samples(State::Percent(7), State::Offline),
+            250,
+            [None, None],
+        );
+        r.save(&d.0).unwrap();
+        let mut r = History::load(&d.0);
+        assert_eq!(
+            r.apply_identified(
+                samples(State::Offline, State::Offline),
+                251,
+                [Some(3), None]
+            )[0]
+            .state,
+            State::Offline
+        );
+    }
+    #[test]
+    fn migration_of_unique_known_receivers_keeps_original_timestamps() {
+        let d = Scratch::new();
+        fs::write(
+            d.0.join(FILE),
+            format!("{HEADER}\n0\t50\tP\t42\tPRO X SUPERLIGHT\n1\t51\tHD\t3801\t{PRO_X_NAME}\n"),
+        )
+        .unwrap();
+        let mut off = samples(State::Offline, State::Offline);
+        off[0].name = "PRO X SUPERLIGHT".into();
+        off[1].name = PRO_X_NAME.into();
+        let mut h = History::load(&d.0);
+        h.bind_legacy_if_unique(1, 111, "PRO X SUPERLIGHT");
+        h.bind_legacy_if_unique(0, 0, "PRO X SUPERLIGHT");
+        // Deux récepteurs homonymes peuvent aussi empêcher de déterminer un id.
+        // Une ligne ancienne ne redevient pas attribuable pour autant.
+        assert_eq!(
+            h.apply_identified(off.clone(), 89, [None, None])[0].state,
+            State::Offline
+        );
+        assert_eq!(
+            h.apply_identified(off.clone(), 90, [Some(321), Some(123)])[0].state,
+            State::Offline
+        );
+        h.bind_legacy_if_unique(0, 321, "PRO X SUPERLIGHT");
+        h.save(&d.0).unwrap();
+        let mut r = History::load(&d.0);
+        r.bind_legacy_if_unique(1, 123, PRO_X_NAME);
+        let result = r.apply_identified(off.clone(), 100, [Some(321), Some(123)]);
+        assert_eq!(result[0].state, cached(State::Percent(42), 50));
+        assert_eq!(
+            result[1].state,
+            cached(
+                State::ProXReading {
+                    mv: 3801,
+                    mode: Power::OnBattery
+                },
+                51
+            )
+        );
+        r.save(&d.0).unwrap();
+        assert_eq!(
+            History::load(&d.0).apply_identified(off, 110, [Some(500), Some(999)])[1].state,
+            State::Offline
+        );
+    }
+    #[test]
     fn invalid_and_future_never_turn_into_zero() {
         let d = Scratch::new();
         for line in [
@@ -443,6 +650,8 @@ mod tests {
             "0\t1000\tL\t\tSouris A",
             "0\t1000\tV\t0\tSouris A",
             "0\tabc\tP\t1\tSouris A",
+            "0\t1000\tP\t1\tSouris A\tmalformé",
+            "0\t1000\tP\t1\tSouris A\t00000000000000000000000000000000",
             "0\t1000\tP\t3\tSouris A\n0\t1000\tP\t4\tSouris A",
         ] {
             fs::write(
@@ -451,7 +660,9 @@ mod tests {
             )
             .unwrap();
             let mut h = History::load(&d.0);
-            let read = h.apply(samples(State::Offline, State::Offline), 1000);
+            let mut absent = samples(State::Offline, State::Offline);
+            absent[1].link = ABSENT.into();
+            let read = h.apply(absent, 1000);
             assert_eq!(read[0].state, State::Offline);
             assert_eq!(read[1].state, cached(State::Percent(0), 1000));
             h.save(&d.0).unwrap();

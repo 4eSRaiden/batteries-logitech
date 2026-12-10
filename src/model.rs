@@ -119,44 +119,95 @@ pub fn needs_receiver(win: Option<&Sample>) -> bool {
     !win.is_some_and(|s| s.state.measured() && !s.link.starts_with("USB"))
 }
 
-/// Une réponse radio explicite de déconnexion invalide une propriété USB en cache.
-/// Une mesure Bluetooth d'un périphérique connecté ne dépend pas du dongle.
-pub fn select(
+pub struct Chosen {
+    pub sample: Sample,
+    pub id: Option<u128>,
+    pub from_radio: bool,
+}
+
+/// Une réponse de déconnexion invalide une mesure USB uniquement si elle
+/// provient du même appareil physique, pas seulement du même type d'accessoire.
+pub fn select_identified(
     role: usize,
     win: Option<Sample>,
     radio: Option<Sample>,
     last: Option<&Sample>,
-) -> Sample {
+    windows_id: Option<u128>,
+    radio_id: Option<u128>,
+) -> Chosen {
     if let Some(w) = win.as_ref() {
         if w.state.measured() {
-            if w.link.starts_with("USB") {
+            if w.link.starts_with("USB") && windows_id.is_some() && windows_id == radio_id {
                 if let Some(r) = radio.as_ref() {
                     if r.state == State::Offline {
-                        return r.clone();
+                        return Chosen {
+                            sample: r.clone(),
+                            id: radio_id,
+                            from_radio: true,
+                        };
                     }
                 }
             }
-            return w.clone();
+            return Chosen {
+                sample: w.clone(),
+                id: windows_id,
+                from_radio: false,
+            };
         }
     }
     if let Some(r) = radio {
-        return r;
+        return Chosen {
+            sample: r,
+            id: radio_id,
+            from_radio: true,
+        };
     }
     if let Some(w) = win {
-        return w;
+        return Chosen {
+            sample: w,
+            id: windows_id,
+            from_radio: false,
+        };
     }
-    Sample {
-        name: last
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| ROLES[role].into()),
-        link: "Aucun périphérique compatible détecté".into(),
-        state: State::Offline,
+    Chosen {
+        sample: Sample {
+            name: last
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| ROLES[role].into()),
+            link: "Aucun périphérique compatible détecté".into(),
+            state: State::Offline,
+        },
+        id: None,
+        from_radio: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn select(
+        role: usize,
+        win: Option<Sample>,
+        radio: Option<Sample>,
+        last: Option<&Sample>,
+    ) -> Sample {
+        select_identified(role, win, radio, last, Some(1), Some(1)).sample
+    }
+    #[test]
+    fn an_unrelated_receiver_cannot_override_a_valid_usb_level() {
+        let w = s("Deuxième souris", "USB · Windows", State::Percent(60));
+        let r = s(
+            "PRO X SUPERLIGHT",
+            "USB · LIGHTSPEED · C547",
+            State::Offline,
+        );
+        for id in [Some(42), None] {
+            let result = select_identified(0, Some(w.clone()), Some(r.clone()), None, Some(24), id);
+            assert_eq!(result.sample, w);
+            assert_eq!(result.id, Some(24));
+            assert!(!result.from_radio);
+        }
+    }
     fn s(n: &str, l: &str, state: State) -> Sample {
         Sample {
             name: n.into(),

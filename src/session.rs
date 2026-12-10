@@ -279,6 +279,8 @@ pub fn uninstall() -> io::Result<()> {
         dir.join(crate::history::TEMP),
         dir.join(crate::estimate::FILE),
         dir.join(crate::estimate::TEMP),
+        dir.join(crate::extras::FILE),
+        dir.join(crate::extras::TEMP),
     ] {
         if let Err(e) = fs::remove_file(path) {
             if e.kind() != io::ErrorKind::NotFound {

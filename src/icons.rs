@@ -134,6 +134,33 @@ const HEADSET: [&[u8]; 7] = [
     b"###...###",
     b".##...##.",
 ];
+const KEYBOARD: [&[u8]; 7] = [
+    b".#########.",
+    b"#.........#",
+    b"#.#.#.#.#.#",
+    b"#..#.#.#..#",
+    b"#.........#",
+    b"#..#####..#",
+    b".#########.",
+];
+const GAMEPAD: [&[u8]; 7] = [
+    b"..#####..",
+    b".#######.",
+    b"##.###.##",
+    b"#...#####",
+    b"##.##.###",
+    b"###...###",
+    b"##.....##",
+];
+const SPEAKER: [&[u8]; 7] = [
+    b"#####", b"##.##", b"#####", b"#...#", b"#.#.#", b"#...#", b"#####",
+];
+const PEN: [&[u8]; 7] = [
+    b"....##.", b"...####", b"...###.", b"..###..", b".###...", b".##....", b"#......",
+];
+const OTHER: [&[u8]; 7] = [
+    b"..###..", b".#####.", b".#...#.", b".#...#.", b".#...#.", b".#...#.", b".#####.",
+];
 const APPROX: [&[u8]; 5] = [b".##..", b"#..##", b".....", b".##..", b"#..##"];
 const APPROX_COLOR: u32 = 0xffeff1ff;
 
@@ -167,11 +194,16 @@ fn frame(slot: usize, state: &State, side: usize, above: bool) -> Vec<u32> {
     let off = matches!(state, State::Offline);
     let cached = matches!(state, State::Cached { .. });
     let estimated = matches!(measured(state), State::Estimated { .. });
-    let (mut face, mut accent) = match (slot == 0, off) {
-        (true, false) => (0xff003642, 0xff69f1cf),
-        (false, false) => (0xff341650, 0xffe6b9ff),
-        (true, true) => (0xff303d43, 0xff8e9da5),
-        (false, true) => (0xff383540, 0xff9f98a9),
+    let (mut face, mut accent) = match (slot, off) {
+        (0, false) => (0xff003642, 0xff69f1cf),
+        (1, false) => (0xff341650, 0xffe6b9ff),
+        (0, true) => (0xff303d43, 0xff8e9da5),
+        (_, true) => (0xff383540, 0xff9f98a9),
+        (2, false) => (0xff12345a, 0xffa5d5ff),
+        (3, false) => (0xff273621, 0xffb3ffa0),
+        (4, false) => (0xff422141, 0xffffb9ee),
+        (5, false) => (0xff3d2c12, 0xfff8d38b),
+        (_, false) => (0xff243446, 0xffb3ccd9),
     };
     if matches!(
         state,
@@ -192,7 +224,15 @@ fn frame(slot: usize, state: &State, side: usize, above: bool) -> Vec<u32> {
     } else {
         (band, 0, side - band, side)
     };
-    let grid = if slot == 0 { &MOUSE } else { &HEADSET };
+    let grid = match slot {
+        0 => &MOUSE,
+        1 => &HEADSET,
+        2 => &KEYBOARD,
+        3 => &GAMEPAD,
+        4 => &SPEAKER,
+        5 => &PEN,
+        _ => &OTHER,
+    };
     let (icon_width, icon_height, icon_x, icon_y) = if above {
         let ih = band - sep;
         let iw = (ih * grid[0].len()).div_ceil(grid.len());
@@ -471,6 +511,37 @@ mod tests {
                 raster(1, &State::Label("Plein".into()), s),
                 raster(1, &State::Percent(100), s)
             );
+        }
+    }
+    #[test]
+    fn extra_kinds_have_distinct_silhouettes_even_without_colour() {
+        for side in [16, 20, 24, 32] {
+            let bitmaps: HashSet<_> = (0..7)
+                .map(|k| {
+                    let p = raster(k, &State::Percent(75), side);
+                    let bg = p[0];
+                    p[..band_height(side) * side]
+                        .iter()
+                        .map(|&v| v != bg)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(bitmaps.len(), 7);
+            for k in 2..7 {
+                let v = State::Percent(20);
+                let live = raster(k, &v, side);
+                let saved = raster(
+                    k,
+                    &State::Cached {
+                        value: Box::new(v),
+                        observed_at: 1,
+                    },
+                    side,
+                );
+                assert!(live.contains(&0xff681f29));
+                assert!(saved.contains(&AMBER));
+                assert!(!saved.contains(&0xff681f29));
+            }
         }
     }
 }
