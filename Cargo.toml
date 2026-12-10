@@ -1,0 +1,24 @@
+[package]
+name = "batteries-logitech"
+version = "1.2.0"
+edition = "2021"
+description = "Deux niveaux de batterie dans la zone de notification de Windows 11"
+license = "MIT"
+repository = "https://github.com/4eSRaiden/batteries-logitech"
+publish = false
+
+[[bin]]
+name = "BatteriesLogitech"
+path = "src/main.rs"
+
+[dependencies]
+roxmltree = "0.21"
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+windows = { version = "0.58.0", features = ["implement", "Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_WinRT"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Time"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 1

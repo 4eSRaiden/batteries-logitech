@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.exe
+*.pdb
+*.part
+etat.txt
+mesures.tsv
+affichage-casque.txt
+pro_x_wireless_headset_battery.xml
+.env
